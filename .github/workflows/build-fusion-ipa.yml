@@ -1,0 +1,66 @@
+name: Build Nuvio tvOS (Fusion Redesign) IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'nuvio-fusion-redesign.patch'
+      - '.github/workflows/build-fusion-ipa.yml'
+
+jobs:
+  build-tvos-ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Clone NuvioTVOS tvos-beta-3.5.5 with submodules
+        run: |
+          git clone --depth 1 --branch tvos-beta-3.5.5 --recurse-submodules https://github.com/bobsupra/NuvioTVOS.git nuvio-src
+
+      - name: Apply Fusion Redesign patch
+        run: |
+          git -C nuvio-src apply --check "$GITHUB_WORKSPACE/nuvio-fusion-redesign.patch"
+          git -C nuvio-src apply "$GITHUB_WORKSPACE/nuvio-fusion-redesign.patch"
+          git -C nuvio-src status -s
+
+      - name: Select Xcode with tvOS SDK
+        run: |
+          SELECTED=""
+          for XCODE_APP in $(ls -d /Applications/Xcode*.app | sort -V -r); do
+            if "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -showsdks 2>/dev/null | grep -qi "appletvos"; then
+              SELECTED="$XCODE_APP"
+              break
+            fi
+          done
+          if [ -z "$SELECTED" ]; then
+            SELECTED=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          fi
+          echo "Selected Xcode: $SELECTED"
+          sudo xcode-select -s "$SELECTED/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i appletvos || true
+
+      - name: Install Tuist
+        run: brew install tuist
+
+      - name: Build unsigned tvOS IPA
+        env:
+          NUVIO_IPA_OUTPUT_DIR: ${{ runner.temp }}/fusion-ipa
+        run: |
+          cd nuvio-src
+          bash scripts/build-ipa.sh
+
+      - name: Package final IPA
+        run: |
+          cp "${{ runner.temp }}/fusion-ipa/NuvioTV-unsigned.ipa" "${{ runner.temp }}/fusion-ipa/NuvioTV-Fusion-3.5.5-unsigned.ipa"
+          ls -lh "${{ runner.temp }}/fusion-ipa/NuvioTV-Fusion-3.5.5-unsigned.ipa"
+
+      - name: Upload NuvioTV Fusion IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NuvioTV-Fusion-3.5.5-unsigned-ipa
+          path: ${{ runner.temp }}/fusion-ipa/NuvioTV-Fusion-3.5.5-unsigned.ipa
+          retention-days: 30
