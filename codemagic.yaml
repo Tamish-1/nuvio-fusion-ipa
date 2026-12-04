@@ -1,0 +1,33 @@
+workflows:
+  nuvio-fusion-tvos-ipa:
+    name: Build Nuvio tvOS (Fusion Redesign) IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Clone NuvioTVOS tvos-beta-3.5.5 and apply Fusion patch
+        script: |
+          set -euo pipefail
+          git clone --depth 1 --branch tvos-beta-3.5.5 --recurse-submodules https://github.com/bobsupra/NuvioTVOS.git nuvio-src
+          git -C nuvio-src apply --check "$CM_BUILD_DIR/nuvio-fusion-redesign.patch"
+          git -C nuvio-src apply "$CM_BUILD_DIR/nuvio-fusion-redesign.patch"
+          git -C nuvio-src status -s
+
+      - name: Install Tuist and verify tvOS SDK
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i appletvos || true
+          brew install tuist
+
+      - name: Build unsigned tvOS IPA
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/output"
+          cd nuvio-src
+          NUVIO_IPA_OUTPUT_DIR="$CM_BUILD_DIR/output" bash scripts/build-ipa.sh
+          cp "$CM_BUILD_DIR/output/NuvioTV-unsigned.ipa" "$CM_BUILD_DIR/output/NuvioTV-Fusion-3.5.5-unsigned.ipa"
+          ls -lh "$CM_BUILD_DIR/output/NuvioTV-Fusion-3.5.5-unsigned.ipa"
+    artifacts:
+      - output/NuvioTV-Fusion-3.5.5-unsigned.ipa
