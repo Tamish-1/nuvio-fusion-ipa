@@ -1,33 +1,142 @@
 workflows:
-  nuvio-fusion-tvos-ipa:
-    name: Build Nuvio tvOS (Fusion Redesign) IPA
+  patch-original-fusion-tvos:
+    name: Patch Original Fusion IPA (Fusion+ Tweak)
     instance_type: mac_mini_m2
-    max_build_duration: 60
+    max_build_duration: 20
     environment:
-      xcode: latest
+      xcode: "26.5"
+      vars:
+        FUSION_GDRIVE_ID: "1UGDbJmVhDkBi5pgh8m_grZciCJgVJund"
     scripts:
-      - name: Clone NuvioTVOS tvos-beta-3.5.5 and apply Fusion patch
+      - name: Locate Fusion+ tweak sources
         script: |
           set -euo pipefail
-          git clone --depth 1 --branch tvos-beta-3.5.5 --recurse-submodules https://github.com/bobsupra/NuvioTVOS.git nuvio-src
-          git -C nuvio-src apply --check "$CM_BUILD_DIR/nuvio-fusion-redesign.patch"
-          git -C nuvio-src apply "$CM_BUILD_DIR/nuvio-fusion-redesign.patch"
-          git -C nuvio-src status -s
+          if [ -f "fusion-plus/FusionPlusLoader.m" ]; then
+            SRC_DIR="$PWD/fusion-plus"
+          elif [ -f "fusion-plus-patcher/FusionPlusLoader.m" ]; then
+            SRC_DIR="$PWD/fusion-plus-patcher"
+          elif [ -f "FusionPlusLoader.m" ]; then
+            SRC_DIR="$PWD"
+          else
+            echo "ERROR: Could not find FusionPlusLoader.m in repo root or fusion-plus/"
+            ls -la
+            exit 1
+          fi
+          echo "SRC_DIR=$SRC_DIR" >> "$CM_ENV"
+          echo "Using tweak sources from: $SRC_DIR"
+          ls -la "$SRC_DIR"
 
-      - name: Install Tuist and verify tvOS SDK
+      - name: Download original Fusion_1_2026_192_signed.ipa
         script: |
           set -euo pipefail
-          xcodebuild -version
-          xcodebuild -showsdks | grep -i appletvos || true
-          brew install tuist
+          mkdir -p work output
+          if [ -f "Fusion_1_2026_192_signed.ipa" ]; then
+            cp "Fusion_1_2026_192_signed.ipa" work/original_fusion.ipa
+          else
+            python3 - <<'PY'
+          import os, re, urllib.request, http.cookiejar
 
-      - name: Build unsigned tvOS IPA
+          file_id = os.environ["FUSION_GDRIVE_ID"]
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+          opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+
+          url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+          resp = opener.open(url, timeout=120)
+          ct = resp.headers.get("Content-Type", "")
+          data = resp.read()
+          if not data.startswith(b"PK\x03\x04"):
+              html = data.decode("utf-8", "ignore")
+              m_uuid = re.search(r'name="uuid" value="([^"]+)"', html)
+              m_conf = re.search(r'name="confirm" value="([^"]+)"', html)
+              params = f"id={file_id}&export=download&confirm={m_conf.group(1) if m_conf else 't'}"
+              if m_uuid:
+                  params += f"&uuid={m_uuid.group(1)}"
+              resp2 = opener.open(f"https://drive.usercontent.google.com/download?{params}", timeout=180)
+              data = resp2.read()
+
+          assert data.startswith(b"PK\x03\x04") and len(data) > 10_000_000, f"Invalid IPA download ({len(data)} bytes)"
+          with open("work/original_fusion.ipa", "wb") as f:
+              f.write(data)
+          print(f"Downloaded original Fusion IPA: {len(data) / 1024 / 1024:.2f} MB")
+          PY
+          fi
+
+      - name: Compile FusionPlus.framework for tvOS arm64
         script: |
           set -euo pipefail
-          mkdir -p "$CM_BUILD_DIR/output"
-          cd nuvio-src
-          NUVIO_IPA_OUTPUT_DIR="$CM_BUILD_DIR/output" bash scripts/build-ipa.sh
-          cp "$CM_BUILD_DIR/output/NuvioTV-unsigned.ipa" "$CM_BUILD_DIR/output/NuvioTV-Fusion-3.5.5-unsigned.ipa"
-          ls -lh "$CM_BUILD_DIR/output/NuvioTV-Fusion-3.5.5-unsigned.ipa"
+          SDK_PATH="$(xcrun --sdk appletvos --show-sdk-path)"
+          echo "tvOS SDK: $SDK_PATH"
+
+          mkdir -p work/FusionPlus.framework
+
+          xcrun --sdk appletvos clang \
+            -arch arm64 \
+            -mtvos-version-min=18.0 \
+            -isysroot "$SDK_PATH" \
+            -fobjc-arc \
+            -fmodules \
+            -O2 \
+            -c "$SRC_DIR/FusionPlusLoader.m" \
+            -o work/FusionPlusLoader.o
+
+          xcrun --sdk appletvos swiftc \
+            -target arm64-apple-tvos18.0 \
+            -sdk "$SDK_PATH" \
+            -swift-version 5 \
+            -O \
+            -whole-module-optimization \
+            -parse-as-library \
+            -module-name FusionPlus \
+            -emit-library \
+            -Xlinker -install_name -Xlinker @rpath/FusionPlus.framework/FusionPlus \
+            -framework Foundation \
+            -framework UIKit \
+            -framework SwiftUI \
+            -framework AVKit \
+            -framework AVFoundation \
+            work/FusionPlusLoader.o \
+            "$SRC_DIR/FusionPlusURLProtocol.swift" \
+            "$SRC_DIR/FusionPlusExtrasUI.swift" \
+            -o work/FusionPlus.framework/FusionPlus
+
+          cp "$SRC_DIR/Info.plist" work/FusionPlus.framework/Info.plist
+          echo "=== FusionPlus.framework linkage ==="
+          otool -L work/FusionPlus.framework/FusionPlus
+          file work/FusionPlus.framework/FusionPlus
+
+      - name: Build insert_dylib and inject FusionPlus into original Fusion.app
+        script: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git work/insert_dylib_src
+          xcrun clang -O2 -Wno-everything work/insert_dylib_src/insert_dylib/main.c -o work/insert_dylib
+
+          mkdir -p work/ipa_unpacked
+          unzip -q work/original_fusion.ipa -d work/ipa_unpacked
+
+          APP_DIR="work/ipa_unpacked/Payload/Fusion.app"
+          test -f "$APP_DIR/Fusion"
+
+          rm -rf "$APP_DIR/Frameworks/FusionPlus.framework"
+          cp -R work/FusionPlus.framework "$APP_DIR/Frameworks/FusionPlus.framework"
+
+          ./work/insert_dylib \
+            --strip-codesig \
+            --inplace \
+            --all-yes \
+            "@rpath/FusionPlus.framework/FusionPlus" \
+            "$APP_DIR/Fusion"
+
+          echo "=== Verifying injected load command in original Fusion binary ==="
+          otool -L "$APP_DIR/Fusion" | grep -i FusionPlus
+
+          # Remove stale signatures so your sideloading signer cleanly signs Fusion + FusionPlus.framework
+          find work/ipa_unpacked -name "_CodeSignature" -type d -exec rm -rf {} +
+
+          # Repackage preserving original Fusion bundle ID (dev.fusionapp.Fusion), UI, settings & addons
+          (cd work/ipa_unpacked && zip -qry "$OLDPWD/output/Fusion_1_2026_192_FusionPlus_unsigned.ipa" Payload)
+          ls -lh output/Fusion_1_2026_192_FusionPlus_unsigned.ipa
+
     artifacts:
-      - output/NuvioTV-Fusion-3.5.5-unsigned.ipa
+      - output/*.ipa
+
